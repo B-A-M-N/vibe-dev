@@ -512,6 +512,14 @@ class VibeConfig(BaseSettings):
             "while files are loaded directly if valid."
         ),
     )
+    custom_middleware: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Python module paths for custom middleware and tool hooks. "
+            "Each module should have 'create_middleware(agent_loop)' and/or "
+            "'create_tool_hooks(agent_loop)' factory functions."
+        ),
+    )
 
     mcp_servers: list[MCPServer] = Field(
         default_factory=list, description="Preferred MCP server configuration entries."

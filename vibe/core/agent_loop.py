@@ -16,6 +16,7 @@ import time
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
+import importlib
 from opentelemetry import trace
 from pydantic import BaseModel
 
@@ -75,6 +76,7 @@ from vibe.core.tools.permissions import (
 from vibe.core.tools.utils import wildcard_match
 from vibe.core.tracing import agent_span, set_tool_result, tool_span
 from vibe.core.trusted_folders import has_agents_md_file
+from vibe.core.tool_hooks import ToolHook, ToolHookResult
 from vibe.core.types import (
     AgentProfileChangedEvent,
     AgentStats,
@@ -262,6 +264,7 @@ class AgentLoop:
 
         self._session_rules: list[ApprovedRule] = []
         self._approval_lock = asyncio.Lock()
+        self.tool_hooks: list[ToolHook] = []
 
         self.telemetry_client = TelemetryClient(
             config_getter=lambda: self.config, session_id_getter=lambda: self.session_id
@@ -576,6 +579,25 @@ class AgentLoop:
             )
         )
 
+        # === Load custom middleware from config.custom_middleware ===
+        if self.config.custom_middleware:
+            for mw_path in self.config.custom_middleware:
+                try:
+                    module = importlib.import_module(mw_path)
+                    # Register ConversationMiddleware
+                    factory = getattr(module, "create_middleware", None)
+                    if factory:
+                        mw = factory(self)
+                        self.middleware_pipeline.add(mw)
+                    # Register ToolHooks
+                    hook_factory = getattr(module, "create_tool_hooks", None)
+                    if hook_factory:
+                        hooks = hook_factory(self)
+                        self.tool_hooks.extend(hooks if isinstance(hooks, list) else [hooks])
+                except Exception as e:
+                    from vibe.core.logger import logger
+                    logger.warning("Failed to load custom middleware %s: %s", mw_path, e)
+
     async def _handle_middleware_result(
         self, result: MiddlewareResult
     ) -> AsyncGenerator[BaseEvent]:
@@ -844,6 +866,26 @@ class AgentLoop:
 
             self.stats.tool_calls_agreed += 1
 
+            # === NEW: Before-tool hooks ===
+            for hook in self.tool_hooks:
+                hook_result = await hook.before_tool(
+                    tool_call.tool_name, tool_call.args_dict, self._get_context()
+                )
+                if hook_result.blocked:
+                    yield self._tool_failure_event(
+                        tool_call, f"Blocked by harness: {hook_result.message}"
+                    )
+                    return
+                if hook_result.modified_args is not None:
+                    tool_call = ResolvedToolCall(
+                        tool_name=tool_call.tool_name,
+                        tool_class=tool_call.tool_class,
+                        call_id=tool_call.call_id,
+                        validated_args=tool_call.tool_class._get_args_class().model_validate(
+                            hook_result.modified_args
+                        ),
+                    )
+
             snapshot = tool_instance.get_file_snapshot(tool_call.validated_args)
             if snapshot is not None:
                 self.rewind_manager.add_snapshot(snapshot)
@@ -869,6 +911,12 @@ class AgentLoop:
                     yield item
                 else:
                     result_model = item
+
+            # === NEW: After-tool hooks ===
+            for hook in self.tool_hooks:
+                await hook.after_tool(
+                    tool_call.tool_name, tool_call.args_dict, result_model, self._get_context()
+                )
 
             duration = time.perf_counter() - start_time
             if result_model is None:
